@@ -1,0 +1,85 @@
+// RVSLH SIMD Register File  (corrected, true 320-bit registers)
+// -----------------------------------------------------------------------------
+// 16 SIMD registers, each holding a full Keccak row = 5 lanes x 64 bits.
+// Physically organised as 5 lane-banks rf[lane][sreg]; SREG n occupies
+// rf[0..4][n].  Lane j (= Keccak column x) lives in bank j.
+//
+//  * 5 combinational 320-bit read ports (a..e).  Most ops use a/b/c; the
+//    rho+pi gather (SIMD_RHOPI) uses all five to read the five state rows.
+//  * 1 synchronous 320-bit write port (compute results from the SIMD ALU).
+//  * 1 synchronous 32-bit "load" write port: writes one 32-bit half of one
+//    lane (used by SIMD_LOAD via the ordinary 32-bit LSU).
+//  * 1 combinational 32-bit "store" read port (used by SIMD_STORE).
+// -----------------------------------------------------------------------------
+
+module cv32e40p_simd_rf (
+    input  logic        clk_i,
+    input  logic        rst_ni,
+
+    // ---- 5 x 320-bit combinational read ports ----
+    input  logic [3:0]   raddr_a_i,
+    input  logic [3:0]   raddr_b_i,
+    input  logic [3:0]   raddr_c_i,
+    input  logic [3:0]   raddr_d_i,
+    input  logic [3:0]   raddr_e_i,
+    output logic [319:0] rdata_a_o,
+    output logic [319:0] rdata_b_o,
+    output logic [319:0] rdata_c_o,
+    output logic [319:0] rdata_d_o,
+    output logic [319:0] rdata_e_o,
+
+    // ---- 320-bit compute write port ----
+    input  logic         we_c_i,
+    input  logic [3:0]   waddr_c_i,
+    input  logic [319:0] wdata_c_i,
+
+    // ---- 32-bit memory-load write port (one half of one lane) ----
+    input  logic         we_ld_i,
+    input  logic [3:0]   waddr_ld_i,
+    input  logic [2:0]   lane_ld_i,   // 0..4
+    input  logic         hi_ld_i,     // 1 = high 32 bits of the lane
+    input  logic [31:0]  wdata_ld_i,
+
+    // ---- 32-bit memory-store read port (combinational) ----
+    input  logic [3:0]   raddr_st_i,
+    input  logic [2:0]   lane_st_i,
+    input  logic         hi_st_i,
+    output logic [31:0]  rdata_st_o
+);
+
+  logic [63:0] rf [5][16];   // rf[lane][sreg]
+
+  // ---- combinational 320-bit reads (assemble all 5 lanes) ----
+  // lane j occupies bits [64*j +: 64]; lane 0 in the low bits.
+  assign rdata_a_o = {rf[4][raddr_a_i], rf[3][raddr_a_i], rf[2][raddr_a_i], rf[1][raddr_a_i], rf[0][raddr_a_i]};
+  assign rdata_b_o = {rf[4][raddr_b_i], rf[3][raddr_b_i], rf[2][raddr_b_i], rf[1][raddr_b_i], rf[0][raddr_b_i]};
+  assign rdata_c_o = {rf[4][raddr_c_i], rf[3][raddr_c_i], rf[2][raddr_c_i], rf[1][raddr_c_i], rf[0][raddr_c_i]};
+  assign rdata_d_o = {rf[4][raddr_d_i], rf[3][raddr_d_i], rf[2][raddr_d_i], rf[1][raddr_d_i], rf[0][raddr_d_i]};
+  assign rdata_e_o = {rf[4][raddr_e_i], rf[3][raddr_e_i], rf[2][raddr_e_i], rf[1][raddr_e_i], rf[0][raddr_e_i]};
+
+  // ---- combinational 32-bit store read ----
+  assign rdata_st_o = hi_st_i ? rf[lane_st_i][raddr_st_i][63:32]
+                              : rf[lane_st_i][raddr_st_i][31:0];
+
+  // ---- synchronous writes ----
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      for (int l = 0; l < 5; l++)
+        for (int n = 0; n < 16; n++)
+          rf[l][n] <= 64'h0;
+    end else begin
+      if (we_c_i) begin
+        rf[0][waddr_c_i] <= wdata_c_i[0*64 +: 64];
+        rf[1][waddr_c_i] <= wdata_c_i[1*64 +: 64];
+        rf[2][waddr_c_i] <= wdata_c_i[2*64 +: 64];
+        rf[3][waddr_c_i] <= wdata_c_i[3*64 +: 64];
+        rf[4][waddr_c_i] <= wdata_c_i[4*64 +: 64];
+      end
+      if (we_ld_i) begin
+        if (hi_ld_i) rf[lane_ld_i][waddr_ld_i][63:32] <= wdata_ld_i;
+        else         rf[lane_ld_i][waddr_ld_i][31:0]  <= wdata_ld_i;
+      end
+    end
+  end
+
+endmodule

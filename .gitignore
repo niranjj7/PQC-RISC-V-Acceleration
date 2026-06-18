@@ -1,0 +1,37 @@
+# ---- Vendored upstream dependencies (clone separately, not our work) ----
+/riscv-gnu-toolchain/
+/verilator/
+/cv32e40p/
+/sphincsplus/
+
+# ---- Reference paper (third-party, not our work) ----
+/RVSLH_Acceleration_of_Postquantum_Standard_SLH-DSA_With_Customized_RISC-V_Processor.pdf
+
+# ---- Vivado / FPGA build output ----
+/vivado_project/
+/.Xil/
+vivado*.jou
+vivado*.log
+vivado*.backup.*
+*.pb
+*.jou
+*.str
+
+# ---- Verilator build output ----
+verilator_tb/obj_*/
+verilator_tb/sim_*
+
+# ---- Compiled / generated artifacts ----
+*.o
+*.d
+*.a
+*.gch
+*.so
+*.elf
+*.bin
+*.out
+
+# ---- Editor / OS / tooling ----
+*.swp
+.DS_Store
+/.claude/

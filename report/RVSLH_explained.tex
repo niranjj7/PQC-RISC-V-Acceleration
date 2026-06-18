@@ -1,0 +1,685 @@
+\documentclass[11pt,a4paper]{article}
+
+% ---- Plain, portable preamble (no color packages) ----
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage{verbatim}
+\usepackage{longtable}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+
+\setlength{\parskip}{0.5em}
+\setlength{\parindent}{0pt}
+
+\title{\textbf{Accelerating Post-Quantum Signatures on a RISC-V Processor}\\[4pt]
+\large A Hardware/Software Co-Design Study of SLH-DSA (SPHINCS\textsuperscript{+})\\
+on the cv32e40p Core --- Project ``RVSLH''}
+\author{Project report --- prepared as a tutorial walkthrough}
+\date{16 June 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report explains, from the ground up, a project that takes a small RISC-V
+processor extended with a custom Keccak (SHA-3 / SHAKE) accelerator and uses it to
+speed up \emph{SLH-DSA}, one of the new post-quantum digital-signature standards.
+We start by reviewing every concept a reader needs --- what post-quantum
+cryptography is, what SLH-DSA / SPHINCS\textsuperscript{+} does, what the Keccak
+permutation and the ``sponge'' are, and what an FPGA, a RISC-V core, and SIMD
+acceleration mean --- and then we describe the original published design we built
+on. The second half of the report presents our own work: making the design
+actually meet timing and fit on the chip, explaining a misleading clock-speed
+claim in the literature, profiling exactly where the time goes, and finally
+designing \emph{three new hardware architectures} that push performance far beyond
+the original. Every hardware change in this project was checked to be
+bit-for-bit identical to a reference, and every clock-speed and area number quoted
+as ``ours'' was measured after full place-and-route on a real Xilinx Artix-7 FPGA.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ======================================================================
+\section{For the absolute beginner: what is this project, in one page?}
+% ======================================================================
+
+Imagine you want to sign a document digitally so that anyone can verify it really
+came from you and was not altered. Today we use signature schemes like RSA and
+elliptic-curve cryptography (ECC) for this. The problem: a large enough
+\emph{quantum computer} would break RSA and ECC. To prepare for that future, the
+U.S. standards body NIST has selected new ``post-quantum'' signature schemes that
+remain secure even against quantum computers. One of them is called
+\textbf{SLH-DSA} (Stateless Hash-Based Digital Signature Algorithm), standardized
+in FIPS~205. It is built almost entirely out of one ingredient: a \emph{hash
+function} (specifically SHAKE256, which is part of the SHA-3 family).
+
+SLH-DSA is extremely conservative and trustworthy, but it is \textbf{slow}: signing
+one message can require \emph{a hundred thousand or more} hash computations. On a
+small embedded processor this can take many seconds. So a natural engineering
+question is: \emph{can we add custom hardware to a small CPU to make this fast
+enough to be practical?}
+
+That is exactly what this project is about. We use:
+\begin{itemize}[noitemsep]
+  \item a small, real, open-source RISC-V processor called \textbf{cv32e40p};
+  \item a custom hardware unit bolted onto it that accelerates the core hash
+        operation (the ``Keccak permutation'');
+  \item an FPGA (a reconfigurable chip) as the target hardware.
+\end{itemize}
+
+We started from a published academic design (an IEEE paper nicknamed ``RVSLH''),
+reproduced it, found and fixed real problems in it, measured honestly how fast it
+actually runs, understood \emph{why} it is as fast as it is and no faster, and then
+invented new hardware to make it several times faster still. The rest of this
+report explains each of those words --- hash, sponge, RISC-V, FPGA, SIMD, timing,
+place-and-route --- and then walks through what we did and why it matters.
+
+% ======================================================================
+\section{Background concepts (beginner $\rightarrow$ standard)}
+% ======================================================================
+
+This section is a glossary you can read top to bottom. Each idea is introduced
+plainly first, then made precise.
+
+\subsection{Why ``post-quantum''?}
+A digital signature scheme relies on a math problem that is easy to do one way but
+hard to undo. RSA relies on the difficulty of factoring large numbers; ECC relies
+on the difficulty of the elliptic-curve discrete logarithm. In 1994 Peter Shor
+showed that a quantum computer could solve \emph{both} of those efficiently. So if
+large quantum computers are ever built, today's signatures become forgeable.
+\textbf{Post-quantum cryptography} means schemes whose hardness does \emph{not}
+rest on factoring or discrete logs, so Shor's algorithm does not apply.
+
+\subsection{Hash functions and SHA-3 / Keccak}
+A \textbf{hash function} takes any input and produces a fixed-size, random-looking
+``fingerprint.'' Good hash functions are one-way (you cannot invert them) and
+collision-resistant (you cannot find two inputs with the same output). The modern
+standard family is \textbf{SHA-3}, whose internal engine is the \textbf{Keccak}
+algorithm. The variable-output members of this family are called \textbf{SHAKE}
+(e.g.\ SHAKE256); SLH-DSA uses SHAKE256.
+
+\subsubsection*{The sponge construction}
+SHA-3/SHAKE process data using a \emph{sponge}. Picture a fixed-size internal
+``state'' (for Keccak it is 1600 bits, often drawn as a $5\times5$ grid of 64-bit
+``lanes''). The sponge works in two phases:
+\begin{enumerate}[noitemsep]
+  \item \textbf{Absorb:} break the message into blocks, XOR each block into part of
+        the state, and after each block stir the state thoroughly.
+  \item \textbf{Squeeze:} read output blocks out of the state, stirring again
+        between reads if more output is needed.
+\end{enumerate}
+The ``stirring'' step is a fixed scrambling function called the \textbf{Keccak-f[1600]
+permutation}. It runs 24 rounds, and each round applies five sub-steps with Greek
+letter names ($\theta,\rho,\pi,\chi,\iota$) that mix the bits in a well-defined way.
+The key fact for this whole project: \textbf{the Keccak-f permutation is a fixed
+function} --- it is exactly the same work every single time, regardless of what
+message you are hashing. That makes it the perfect, predictable target for a
+hardware accelerator.
+
+\subsection{SLH-DSA / SPHINCS\textsuperscript{+}: signing with only hashes}
+SLH-DSA (the standardized form of the scheme formerly called
+SPHINCS\textsuperscript{+}) builds a complete signature scheme out of nothing but
+hash calls. The high-level ingredients:
+\begin{itemize}[noitemsep]
+  \item \textbf{One-time signatures (WOTS\textsuperscript{+}):} a way to sign a
+        single message using hash chains --- you repeatedly hash a secret value a
+        number of steps controlled by a parameter $w$ (the ``Winternitz''
+        parameter).
+  \item \textbf{Few-time signatures (FORS):} sign a hash of the message by
+        revealing leaves of several small hash trees.
+  \item \textbf{A hypertree (Merkle trees stacked in $d$ layers):} authenticates
+        the one-time keys so the overall public key stays small.
+\end{itemize}
+Because everything is hashes, the security rests only on the hash function ---
+which is why the scheme is trusted --- but it also means \emph{a lot} of hashing.
+A single SPHINCS\textsuperscript{+}-SHAKE-128f signature performs about
+\textbf{105{,}937 Keccak permutations}. The parameter sets have short names like
+\texttt{128f} (``fast,'' larger signatures) and \texttt{128s} (``small,'' slower);
+\texttt{f}/\texttt{s} trade signing speed against signature size.
+
+\subsection{What is an FPGA?}
+A \textbf{Field-Programmable Gate Array} is a chip whose digital logic you can
+configure after manufacturing. Instead of fixed gates, it contains a sea of small
+configurable blocks that you wire up by loading a ``bitstream.'' The building
+blocks we care about:
+\begin{itemize}[noitemsep]
+  \item \textbf{LUTs} (look-up tables): implement arbitrary small logic functions.
+  \item \textbf{FFs} (flip-flops): 1-bit memory elements, the registers.
+  \item \textbf{BRAM} (block RAM): dedicated on-chip memory blocks. On our Artix-7
+        the unit is a \textbf{RAMB36} (a 36-kbit block). These matter a lot later.
+  \item \textbf{DSP} blocks: hardwired multiply/arithmetic units.
+\end{itemize}
+Our target is a Xilinx \textbf{Artix-7} FPGA (the small \texttt{xc7a35t} part has
+only 50 RAMB36 blocks --- remember that number). The ``-1'' or ``-3'' suffix is the
+\textbf{speed grade}: -3 silicon is faster than -1.
+
+\subsection{RISC-V and the cv32e40p core}
+\textbf{RISC-V} is a free, open instruction-set architecture (the ``language'' a
+processor speaks). \textbf{cv32e40p} is a small, real, open-source 32-bit RISC-V
+CPU core (from the OpenHW/PULP project). Being open-source means we can add our own
+custom instructions and hardware to it --- which is the whole point: we extend it
+with a Keccak accelerator.
+
+\subsection{SIMD and ``custom instructions''}
+\textbf{SIMD} stands for ``Single Instruction, Multiple Data'': one instruction
+operates on a wide chunk of data at once. The Keccak state is 1600 bits wide, so a
+plain 32-bit CPU needs many instructions to touch it all. The RVSLH design adds a
+\textbf{320-bit-wide} datapath and new custom instructions so that one Keccak row
+(a $5\times64=320$-bit slice) is processed in one shot. This needs:
+\begin{itemize}[noitemsep]
+  \item a \textbf{SIMD register file} --- wide registers (320 bits) holding the
+        Keccak state;
+  \item a \textbf{SIMD ALU} --- wide logic that performs the
+        $\theta,\rho,\pi,\chi,\iota$ steps.
+\end{itemize}
+
+\subsection{Hardware/software co-design}
+\textbf{HW/SW co-design} means deciding, deliberately, which parts of a job run as
+software on the CPU and which parts run as dedicated hardware. Putting everything in
+software is flexible but slow; putting everything in hardware is fast but rigid and
+area-hungry. The art is to move the \emph{right} part into hardware. A recurring
+theme of this report is figuring out exactly where that boundary should be for
+SLH-DSA --- and our results show the original paper drew it in a place that leaves a
+lot of performance unclaimed.
+
+\subsection{Two FPGA terms you must not confuse: synthesis vs.\ place-and-route}
+Turning HDL (hardware description code) into a working FPGA design has two main
+stages, and the difference between them is central to one of our findings:
+\begin{itemize}[noitemsep]
+  \item \textbf{Synthesis} turns your code into a netlist of LUTs/FFs and
+        \emph{estimates} timing assuming wires are almost free. Optimistic.
+  \item \textbf{Place-and-route (P\&R)} actually places each block at a physical
+        location and routes real wires between them. Wire (interconnect) delay is
+        now real, and on an FPGA it often dominates. This is the honest number.
+\end{itemize}
+The maximum clock frequency a design can run at is called \textbf{Fmax}. A
+synthesis-only Fmax is almost always higher than the routed Fmax --- and confusing
+the two is exactly the mistake we untangle in Section~\ref{sec:185}.
+
+% ======================================================================
+\section{The starting point: the published RVSLH design}
+% ======================================================================
+
+Our baseline is the design of Ye, Li, Wang, Cheung \& Huang, \emph{``RVSLH:
+Acceleration of Post-quantum Standard SLH-DSA with Customized RISC-V Processor,''}
+IEEE Transactions on VLSI Systems, vol.\ 33 no.\ 7, July 2025 (Zhejiang
+University). We have their design as our working tree.
+
+\textbf{What it provides.} A cv32e40p core extended with a SIMD Keccak unit that
+accelerates \emph{one Keccak-f[1600] permutation at a time, sequentially}. The
+SHAKE sponge bookkeeping (absorb / pad / squeeze) and all of the SLH-DSA
+orchestration (WOTS, FORS, Merkle trees, address handling) stay in \emph{software}
+on the CPU.
+
+\textbf{What the paper reports.} A clock of \textbf{185\,MHz} and an FPGA resource
+envelope of LUT/FF/BRAM/DSP $=$ \textbf{13{,}474 / 5{,}574 / 24 / 5} on Artix-7.
+
+\textbf{Two gaps that motivated our work.}
+\begin{enumerate}[noitemsep]
+  \item The 185\,MHz number could not be reproduced after place-and-route.
+  \item Accelerating only the permutation leaves most of the end-to-end signing
+        cost untouched (we quantify this in Section~\ref{sec:profile}).
+\end{enumerate}
+
+% ======================================================================
+\section{Methodology and tools}
+% ======================================================================
+
+Before the contributions, here is the ``lab setup'' --- the tools and how we used
+them, so the numbers below are reproducible and trustworthy.
+
+\begin{description}[style=unboxed,leftmargin=0pt]
+  \item[RISC-V GNU toolchain] compiles the SLH-DSA reference C code
+        (SPHINCS\textsuperscript{+} reference implementation) into RISC-V binaries
+        that run on the core.
+  \item[Verilator] a fast, cycle-accurate simulator that turns the Verilog/SystemVerilog
+        RTL into C++ and runs it. We use it to (a) \emph{verify correctness}
+        bit-for-bit, and (b) \emph{count cycles} precisely. This is how every
+        ``cyc/permute'' number in this report was obtained.
+  \item[Xilinx Vivado 2025.2] performs synthesis and place-and-route on the Artix-7,
+        giving the honest Fmax and the LUT/FF/BRAM/DSP resource counts. Every number
+        we label ``routed'' comes from here.
+  \item[Verification discipline] there is \emph{no} git in this tree, so before any
+        edit to production RTL we save a timestamped \texttt{.bak}. Every hardware
+        change is checked by re-running a known Keccak test that must produce the
+        reference value \texttt{0xf64b9e07}, plus a write-stream hash comparison
+        against a ``golden'' build, so we can prove a change is bit-exact.
+\end{description}
+
+A practical note that recurs below: Vivado 2025.2's post-route
+\texttt{phys\_opt\_design} optimization pass \emph{segfaults} on this design (a tool
+bug, not a design bug). Our reliable flow simply omits that pass and reports timing
+right after routing; this costs about $0.5$\,ns of slack but is reproducible.
+
+% ======================================================================
+\section{Contribution 1 --- Making the design route and fit}
+% ======================================================================
+
+The delivered SIMD design did not close timing and nearly filled the chip. Making
+it real was the necessary first step.
+
+\subsection{Finding the true critical path}
+The \textbf{critical path} is the slowest logic path between two registers; it sets
+Fmax. At first the worst path \emph{looked} like a tangled mix of the main ALU's
+adder and the serial divider. We suspected this was an artifact of an aggressive
+synthesis option (\texttt{-retiming -flatten\_hierarchy rebuilt}), which can rename
+and merge cells. We confirmed it by running a control synthesis \emph{without}
+retiming: the result was identical, and reading the path net-by-net showed the
+``divider'' cells were just renamed labels. The \emph{real} path was:
+
+\begin{quote}
+main-ALU result $\rightarrow$ writeback forwarding network $\rightarrow$ the
+\emph{write port of the SIMD register file}.
+\end{quote}
+
+In plain terms: when a value being computed by the ALU \emph{this cycle} was
+immediately forwarded into a load of the wide SIMD register file, the entire ALU
+delay stacked up in front of the SIMD register-file write. That is what was slow.
+
+\subsection{The fixes}
+\begin{description}[style=unboxed,leftmargin=0pt]
+  \item[\texttt{simdfw} fix (forwarding):] in \texttt{cv32e40p\_id\_stage.sv} we
+        gave the SIMD load port its own data mux that \emph{omits} the live
+        ``forward-from-EX-stage'' path. We proved this is bit-exact: the conditions
+        under which a SIMD load fires guarantee the committed value is never the
+        omitted one. Result: \textbf{61.5\,MHz $\rightarrow$ 71.4\,MHz}.
+  \item[BRAM-backed SIMD register file:] the biggest win. The original SIMD register
+        file was built out of ordinary flip-flops --- roughly 11{,}000 LUTs of
+        storage plus five huge 320-bit-wide read multiplexers --- which both
+        consumed area and congested routing. We rewrote
+        \texttt{cv32e40p\_simd\_rf.sv} as \textbf{five replicated block-RAM banks}
+        (\texttt{ram\_style="block"}) with synchronous reads. This moved the state
+        into BRAM, freed the LUTs, and relieved congestion. The trade-off: a block
+        RAM read takes one cycle, so we added a one-cycle stall on SIMD read ops
+        (correct by construction --- the write always lands before the next read).
+  \item[ALU trims:] in \texttt{cv32e40p\_alu.sv} we removed a dead ``rounding''
+        adder that sat in series on the critical path, and gated off the
+        PULP-specific result-mux arms our configuration never uses. Both are
+        provably equivalent at our settings.
+\end{description}
+
+\subsection{Results}
+\begin{table}[h]
+\centering
+\caption{Routed results on Artix-7 \texttt{xc7a35t-1}, clock period target
+$5.405$\,ns. Every step verified bit-exact.}
+\begin{tabular}{lrrrrr}
+\toprule
+Stage & Fmax & LUT & FF & BRAM & DSP \\
+\midrule
+original SIMD & 61.5\,MHz & $\sim$20{,}000 & 7{,}528 & 0 & 7 \\
+$+$ \texttt{simdfw} fix & 71.4\,MHz & --- & --- & --- & --- \\
+$+$ BRAM-RF $+$ ALU trims & \textbf{77.6\,MHz} & \textbf{8{,}793} & \textbf{2{,}333} & \textbf{25} & \textbf{5} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+(With the crashing \texttt{phys\_opt} pass it reaches $\approx 80.6$\,MHz.) We came
+in \emph{well under} the paper's area envelope --- 8{,}793 LUTs versus the paper's
+13{,}474 --- with every resource target met. The persistent remaining bottleneck is
+the single-cycle ``ALU result $\rightarrow$ register-file write'' path, which is
+about two-thirds wire delay even at 44\% chip utilization: it is logic-plus-route
+depth, not congestion, so cheap wins are exhausted here.
+
+% ======================================================================
+\section{Contribution 2 --- Resolving the ``why not 185\,MHz?'' question}
+\label{sec:185}
+% ======================================================================
+
+This is the cleanest result for a non-specialist audience, because it is about
+\emph{honesty in reporting}.
+
+We could not route the design at 185\,MHz no matter what we tried, so we
+investigated. The resolution rests on the synthesis-vs-route distinction from
+Section~2.9:
+
+\begin{itemize}[noitemsep]
+  \item The paper's \textbf{185\,MHz is a post-\emph{synthesis} estimate}, not a
+        routed one. Its Table~II is literally titled ``Hardware \emph{Synthesis}
+        Results,'' and the text says Vivado is used to \emph{synthesize}, reaching
+        185\,MHz. They never ran place-and-route timing closure.
+  \item We \emph{reproduce their number with their methodology}: our own
+        post-synthesis, logic-only worst path is $5.506$\,ns
+        $\Rightarrow 181.6$\,MHz $\approx 185$. So the logic depth is the same; we
+        are not doing worse work.
+  \item But our \textbf{post-route} worst path is $9.054$\,ns, of which
+        \textbf{82\% is wire delay} --- giving \textbf{77.6\,MHz on -1 silicon} and
+        \textbf{$\approx$105\,MHz on the fastest Artix-7 (-3) grade}. A device sweep
+        confirmed this is a property of the speed grade, not the die size: both a
+        100t and a 200t -3 part land near 103--105\,MHz.
+\end{itemize}
+
+\textbf{Conclusion:} a routed 185\,MHz is \emph{not reachable on any Artix-7 speed
+grade}. The path is dominated by interconnect that place-and-route physically cannot
+shorten; reaching 185\,MHz routed would require a faster device family (e.g.\
+Kintex-7 / UltraScale+) or RTL pipelining to split the long logic+route path. This
+replaces an unqualified marketing-style number with a measured, defensible ceiling
+--- and it is an important methodological lesson: \emph{always state whether an FPGA
+frequency is post-synthesis or post-route.}
+
+% ======================================================================
+\section{Contribution 3 --- Profiling: where does the time actually go?}
+\label{sec:profile}
+% ======================================================================
+
+To know \emph{what} to accelerate, we measured \emph{where} the cycles go. We built
+a PC-sampling profiler: a debug tap exposes the program counter every cycle in the
+Verilator simulation, we bin it per function, and stall cycles correctly accrue to
+the stalling instruction. We then ran a full software SLH-DSA / SPHINCS\textsuperscript{+}-SHAKE-128f
+\emph{sign} (accelerator deliberately \emph{off}, to see the pure software profile).
+
+\subsection{The headline breakdown}
+\begin{table}[h]
+\centering
+\caption{Cycle attribution of one software \texttt{sign()} (SPHINCS\textsuperscript{+}-SHAKE-128f).}
+\begin{tabular}{lr}
+\toprule
+Category & Share of cycles \\
+\midrule
+\textbf{Keccak-f[1600] permutation (the HW target)} & \textbf{88.8\,\%} \\
+SHAKE sponge glue (absorb / squeeze / pad) & 11.0\,\% \\
+\emph{All} SLH-DSA orchestration (WOTS$+$FORS$+$ADRS$+$trees$+$memory) & $\approx 0.4\,\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The permutation utterly dominates; the entire hypertree/FORS bookkeeping is
+\emph{noise} ($\sim$0.4\%). Keygen profiles identically (88.9\% permute), confirming
+this is a property of the primitives, not of the operation. In absolute terms, a
+software 128f signature is about \textbf{2.17 billion cycles $\approx$ 20.7 seconds}
+at the 105\,MHz routed ceiling.
+
+\subsection{The 8.9$\times$ Amdahl wall --- the most important number in the project}
+\textbf{Amdahl's law} says: if a part that takes fraction $f$ of the time is sped up
+by a factor $S$, the overall speedup is
+\[
+\text{speedup} = \frac{1}{(1-f) + f/S}.
+\]
+With $f = 0.888$ (the permutation) and $S \to \infty$ (a permutation that becomes
+\emph{free}), the overall speedup tops out at
+\[
+\frac{1}{1 - 0.888} = \mathbf{8.9\times}.
+\]
+\textbf{This is the wall the original paper's approach hits.} No matter how fast you
+make the permutation alone, you cannot beat $8.9\times$ end-to-end, because the
+remaining 11\% --- the \emph{SHAKE sponge glue}, not the orchestration --- becomes
+the new bottleneck. This single insight is what motivates all three of our new
+hardware architectures in Sections~9--11: each one is designed to break a different
+part of this wall.
+
+\subsection{Two real bugs found along the way}
+Profiling forced us to fix two test-bench bugs that had quietly undermined earlier
+results:
+\begin{enumerate}[noitemsep]
+  \item \textbf{Reset dropped the first fetched instruction}, which happened to be
+        the stack-pointer initialization --- so the stack pointer was left near zero
+        and every stack access silently corrupted memory. Fixed with two leading
+        NOPs in startup.
+  \item \textbf{A zero-latency memory model violated the OBI bus protocol} (it
+        asserted grant and read-valid in the same cycle), corrupting loads under
+        heavy control flow. Fixed with a properly pipelined bus model.
+\end{enumerate}
+These fixes pushed the first observed corruption from cycle $\sim$3{,}700 out to
+$\sim$184 million, and revealed that the project's long-trusted ``golden''
+reference had actually been a snapshot of a \emph{never-completing} keygen. In other
+words, correcting the methodology corrected the ground truth everyone had been
+comparing against.
+
+% ======================================================================
+\section{Contribution 4 --- Size/throughput Pareto study}
+% ======================================================================
+
+Before building new hardware, we asked a design-space question: \emph{does adding
+an accelerator change which SLH-DSA parameter set you should pick?} We built an
+analytic explorer (\texttt{pareto\_explorer.py}) that self-checks on every run and is
+validated exactly against host reference counts (128f sign $=$ 105{,}937
+permutations, keygen $=$ 4{,}527, and all six NIST signature sizes match exactly).
+
+The key reasoning: because Keccak-f is a fixed permutation, the \emph{cost per
+permutation} is the same for every parameter set; only the \emph{number} of
+permutations changes. The accelerator multiplies the permutation term by a constant
+factor that is the same for every configuration. Therefore:
+
+\begin{itemize}[noitemsep]
+  \item \textbf{The accelerator does not change which parameter set is optimal ---
+        only the latency.} The size-vs-speed Pareto \emph{ranking} is
+        acceleration-invariant; choose parameters from security and signature size,
+        and treat acceleration as a pure latency multiplier.
+  \item \textbf{$w = 256$ is a ``size trap''}: it makes signatures 62\% smaller but
+        costs 100--500$\times$ more hashing, which acceleration cannot rescue.
+  \item Therefore the lever that actually \emph{bends the curve} is not parameter
+        re-tuning but \textbf{parallel / batched permutation} --- which is exactly
+        what we build next.
+\end{itemize}
+
+% ======================================================================
+\section{Contribution 5 --- Whole-SHAKE in hardware (breaking the 8.9$\times$ wall)}
+% ======================================================================
+
+The profiling said: a permutation-only accelerator dies at $8.9\times$ because the
+11\% SHAKE sponge glue then dominates. The fix is obvious once stated --- move the
+\emph{whole} SHAKE (absorb $+$ permute $+$ squeeze) into hardware, not just the
+permutation.
+
+We built \texttt{keccak\_sponge.sv}: a synthesizable finite-state machine (FSM) that
+drives the BRAM SIMD register file and the SIMD ALU through absorb and all 24 rounds
+\emph{autonomously}, without the CPU stepping in between. Because the block-RAM
+reads are one-cycle-latency, the FSM uses a two-phase read/write micro-sequence.
+
+We verified it bit-exact against a software Keccak-f[1600] reference (the known
+\texttt{0xf64b9e07} vector plus swept-message absorbs) and measured it in Verilator:
+\begin{itemize}[noitemsep]
+  \item permutation (state resident in HW) $=$ \textbf{914 cycles} --- which
+        corroborates the on-CPU 926-cycle figure to within 1.3\%, confirming the
+        $\sim$2-cycle-per-operation cost is real and is set by block-RAM read latency;
+  \item orchestration glue $\le$ \textbf{8 cycles per SHAKE call} --- about
+        ten times cheaper than our earlier estimate.
+\end{itemize}
+
+\textbf{Impact:} removing the 11\% glue from the CPU lifts the end-to-end ceiling
+from \textbf{8.9$\times$ to about 22.5$\times$}. The 128f signature time drops from
+20.7\,s to about \textbf{0.99\,s}. The only remaining unknown is the
+coupling-dependent handshake cost between CPU and accelerator, which is a pure design
+knob; even pessimistic assumptions stay comfortably above the old wall.
+
+% ======================================================================
+\section{Contribution 6 --- 2-way interleaved permutation engine}
+% ======================================================================
+
+The other lever the profiling pointed to is \textbf{parallelism}: a 128f signature
+is $\sim$105{,}937 hashes with enormous independent parallelism (35 WOTS chains per
+leaf, 8 leaves per subtree, 33 FORS trees --- all independent). So we can run several
+permutations at once.
+
+Here is the clever part. A single permutation cannot keep the SIMD ALU busy every
+cycle: every operation has a one-cycle ``bubble'' while it waits for its block-RAM
+read. We built \texttt{keccak\_engine2.sv}, which runs \textbf{two independent
+permutations interleaved}, offset by one cycle. While lane~A is stuck in its read
+bubble, lane~B's computation uses the ALU --- so the \emph{single} shared ALU is busy
+\emph{every} cycle.
+
+We verified both lanes bit-exact (lane~A the known vector, lane~B independent) and
+measured: \textbf{2 permutations in 916 cycles $=$ 458 cycles/permutation $=$
+2.00$\times$, essentially for free} --- it needs one extra register file but the
+\emph{same single ALU}. This composes with the whole-SHAKE engine: combining them
+gives a modeled ceiling of about \textbf{44.8$\times$} end-to-end. Going beyond
+2-way saturates the one ALU, so wider interleaving needs more ALUs --- which leads
+directly to the area problem solved in the final contribution.
+
+% ======================================================================
+\section{Contribution 7 --- The dual-lane shared register file (the key new IP)}
+% ======================================================================
+
+This is the most original hardware contribution, and it comes from a measurement
+that reframed the whole throughput problem.
+
+\subsection{The realization: block RAM, not the ALU, is the limiter}
+When we synthesized the 2-way engine, it consumed \textbf{all 50 RAMB36 blocks} of
+the \texttt{xc7a35t} --- the entire part. Investigating why, we found that
+\emph{each} SIMD register file costs \textbf{25 RAMB36 tiles}: five read ports, each
+needing five tiles to span the 320-bit Keccak row (since a RAMB36 in
+simple-dual-port mode is 72 bits wide, and $320/72 \Rightarrow 5$ tiles). Yet the
+register file uses only 16 of a possible 512 depth rows --- about \textbf{3\%} of the
+memory's depth. So the register file is \emph{width-and-port}-bound, not
+capacity-bound, and \textbf{block RAM is the real throughput limiter, not the ALU.}
+Naively replicating engines to get more throughput would need a bigger chip
+(2 lanes $=$ 50 tiles already full; 4 lanes would need 100).
+
+\subsection{The idea: pack two lanes into one register file}
+A RAMB36 has a \emph{second, unused} port (it is a true dual-port memory), and we are
+wasting 97\% of its depth. So we built \texttt{cv32e40p\_simd\_rf\_dual.sv}, which
+serves \textbf{two interleaved lanes from one 25-tile register file}:
+\begin{itemize}[noitemsep]
+  \item The two lanes never read in the \emph{same} cycle (lane~A fetches operands
+        while lane~B computes), so the five read banks are \textbf{time-multiplexed
+        by phase} rather than duplicated.
+  \item The two 16-register windows are \textbf{depth-packed}: lane~0 uses rows
+        0--15, lane~1 uses rows 16--31. The two windows fit in the formerly-wasted
+        depth.
+  \item Each bank stays a simple-dual-port block RAM, so it still infers as the same
+        25 tiles --- but now those 25 tiles serve \emph{two} lanes instead of one.
+\end{itemize}
+Crucially, the production core's register file is \emph{never touched}; this is a new
+standalone file.
+
+\subsection{The payoff: a 4$\times$ engine fits the original chip}
+We then built two engines on top of this:
+\begin{itemize}[noitemsep]
+  \item \texttt{keccak\_engine2\_dual} --- 2-way on the shared RF: same 458
+        cyc/permutation and bit-exact, but \emph{half the BRAM}, $\sim$30\% fewer
+        LUTs, and \emph{higher} Fmax than the two-register-file \texttt{engine2}.
+  \item \texttt{keccak\_engine4\_dual} --- two shared-RF blocks $=$ 4 lanes / 2 ALUs
+        $=$ \textbf{229 cyc/permutation (4$\times$)} that \textbf{fits the real
+        xc7a35t} at 50 BRAM. This is the throughput level that was \emph{impossible}
+        under naive replication (which would need 100 tiles / a larger part). All
+        four lanes verified bit-exact.
+\end{itemize}
+
+\subsection{Combined results}
+\begin{table}[h]
+\centering
+\caption{All engines routed on Artix-7 \texttt{xc7a35t-1}, all bit-exact, 0 errors.
+The dual-lane RF improves Fmax at each step by relieving the 100\%-BRAM routing
+congestion.}
+\begin{tabular}{lccrrrr}
+\toprule
+Engine & lanes / ALU & cyc/perm & throughput & Fmax & LUT & BRAM \\
+\midrule
+\texttt{keccak\_sponge} (serial)        & 1 / 1 & 914 & $1\times$ & 92.3 & 3{,}396 & 25 / 50 \\
+\texttt{keccak\_engine2} (two RFs)      & 2 / 1 & 458 & $2\times$ & 83.4 & 4{,}990 & 50 / 50 \\
+\textbf{\texttt{keccak\_engine2\_dual}} (shared RF) & 2 / 1 & 458 & $2\times$ & \textbf{92.4} & 3{,}489 & \textbf{25 / 50} \\
+\textbf{\texttt{keccak\_engine4\_dual}} ($2\times$ shared) & 4 / 2 & 229 & $\mathbf{4\times}$ & \textbf{95.2} & 6{,}795 & 50 / 50 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The dual-lane register file improves Fmax at each step (83 $\rightarrow$ 92
+$\rightarrow$ 95\,MHz) precisely because it relieves the full-BRAM congestion. The
+next rung up (8 lanes / 4 ALUs, 114 cyc/permutation) needs 100 BRAM and so a larger
+Artix-7 part; its cycle count is measurable in simulation but we leave it modeled.
+
+% ======================================================================
+\section{Putting it all together}
+% ======================================================================
+
+\begin{table}[h]
+\centering
+\caption{Net contribution at a glance: paper baseline vs.\ this work.}
+\begin{tabular}{p{0.20\textwidth}p{0.32\textwidth}p{0.40\textwidth}}
+\toprule
+Axis & Paper baseline & This work \\
+\midrule
+Timing & 185\,MHz (synthesis only) & Honest \emph{routed} 77.6 (-1) / $\sim$105 (-3)\,MHz; 185 claim explained \\
+Area & 13.5k LUT envelope & \textbf{8.8k LUT}, comfortably under \\
+Acceleration scope & one permutation, serial, software sponge glue & \textbf{whole-SHAKE in HW (8.9$\times\!\rightarrow\!$22.5$\times$)} $+$ interleaved / multi-lane permutation (2$\times$, 4$\times$) \\
+Understanding & --- & full cycle attribution, the 8.9$\times$ Amdahl wall, two test-bench bugs fixed \\
+Design study & fixed parameters & size/throughput Pareto frontier $+$ acceleration-invariance result \\
+Key new IP & --- & \textbf{dual-lane shared register file} --- 2$\times$ BRAM density, fits a 4$\times$ Keccak engine on the original part \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{In one sentence:} we took a synthesis-only, single-permutation design, made
+it \emph{route and fit with honest numbers}, \emph{explained its real performance
+ceiling}, and then pushed past that ceiling with three new hardware architectures
+--- culminating in a register-file densification that lets a 4$\times$
+Keccak-throughput engine fit the original Artix-7 part, all verified bit-exact and
+placed-and-routed.
+
+\subsection{What a reader should take away}
+\begin{enumerate}[noitemsep]
+  \item Post-quantum signing with SLH-DSA is dominated ($\sim$89\%) by one fixed
+        operation, the Keccak permutation --- an ideal accelerator target.
+  \item But accelerating only that operation hits a hard $8.9\times$ Amdahl wall;
+        the real engineering is deciding the HW/SW boundary correctly.
+  \item Moving the \emph{whole} SHAKE into hardware ($\sim$22.5$\times$) and running
+        permutations \emph{in parallel} (2$\times$, 4$\times$) break that wall along
+        two orthogonal axes that compose.
+  \item On a real FPGA the binding constraint was not arithmetic but
+        \emph{memory ports}; recognizing that, and packing two compute lanes into one
+        block-RAM-backed register file, is what made the high-throughput design
+        physically fit.
+  \item Throughout, the discipline that gives the results value is honesty:
+        post-route (not post-synthesis) frequencies, bit-exact verification, and
+        correcting a flawed golden reference.
+\end{enumerate}
+
+% ======================================================================
+\section*{Appendix A --- Glossary quick reference}
+\addcontentsline{toc}{section}{Appendix A --- Glossary quick reference}
+% ======================================================================
+\begin{description}[style=unboxed,leftmargin=0pt,noitemsep]
+  \item[SLH-DSA / SPHINCS\textsuperscript{+}] stateless hash-based post-quantum
+        signature scheme (FIPS 205).
+  \item[Keccak-f[1600]] the fixed 24-round, 1600-bit permutation at the heart of
+        SHA-3 / SHAKE.
+  \item[SHAKE256] the extendable-output SHA-3 function SLH-DSA uses for all hashing.
+  \item[Sponge] the absorb/squeeze construction that turns the fixed permutation into
+        a hash.
+  \item[cv32e40p] the small open-source 32-bit RISC-V CPU core we extend.
+  \item[SIMD] one instruction over wide (320-bit) data; here, one Keccak row at a time.
+  \item[FPGA / Artix-7] the reconfigurable target chip; \texttt{xc7a35t} has 50
+        RAMB36 blocks.
+  \item[LUT / FF / BRAM / DSP] the FPGA's logic / register / memory / multiplier
+        resources.
+  \item[RAMB36] one 36-kbit Xilinx block-RAM tile; the unit that turned out to be the
+        throughput limiter.
+  \item[Synthesis vs.\ P\&R] optimistic logic-only estimate vs.\ honest
+        routed-with-wires result.
+  \item[Fmax] maximum clock frequency a routed design supports.
+  \item[Amdahl's law] the formula bounding overall speedup when only part of a
+        workload is accelerated.
+  \item[Bit-exact] producing output identical, bit for bit, to a reference --- our
+        correctness standard.
+\end{description}
+
+% ======================================================================
+\section*{Appendix B --- Principal source files}
+\addcontentsline{toc}{section}{Appendix B --- Principal source files}
+% ======================================================================
+\begin{longtable}{p{0.34\textwidth}p{0.60\textwidth}}
+\toprule
+Area & Files \\
+\midrule
+Timing / area fixes & \texttt{cv32e40p\_id\_stage.sv}, \texttt{cv32e40p\_simd\_rf.sv}, \texttt{cv32e40p\_alu.sv} \\
+Profiling & \texttt{sim\_main\_prof.cpp}, \texttt{analyze\_prof.py}, \texttt{report/PROFILE\_signing.md} \\
+Pareto study & \texttt{pareto\_explorer.py}, \texttt{report/PARETO\_size\_throughput.md} \\
+Whole-SHAKE / interleave engines & \texttt{keccak\_sponge.sv}, \texttt{keccak\_engine2.sv} ($+$ test benches) \\
+Dual-lane RF densification & \texttt{cv32e40p\_simd\_rf\_dual.sv}, \texttt{keccak\_engine2\_dual.sv}, \texttt{keccak\_engine4\_dual.sv} \\
+Synthesis flow & \texttt{vivado\_project/synth\_engine.tcl}, \texttt{flow\_devsweep.tcl} \\
+\bottomrule
+\end{longtable}
+
+\vspace{1em}
+\emph{All FPGA results on Artix-7 \texttt{xc7a35t-1} unless noted; routed Artix-7
+ceiling $\approx$105\,MHz. No git in this tree (timestamped \texttt{.bak} files
+precede every production-RTL edit). Vivado 2025.2 post-route \texttt{phys\_opt\_design}
+segfaults and is omitted from the reliable flow.}
+
+\end{document}

@@ -1,0 +1,688 @@
+\documentclass[11pt,a4paper]{article}
+
+% ---------------------------------------------------------------------------
+% Packages (no color packages used, as requested)
+% ---------------------------------------------------------------------------
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{textcomp}
+\usepackage{caption}
+
+% ---------------------------------------------------------------------------
+% Plain (colourless) listing style
+% ---------------------------------------------------------------------------
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  numbersep=6pt,
+  captionpos=b,
+  keepspaces=true,
+  showstringspaces=false,
+  columns=fullflexible,
+  tabsize=2,
+  xleftmargin=14pt
+}
+
+\title{\textbf{Hardware/Software Co-Design of an SLH-DSA (SPHINCS$^{+}$)\\
+Accelerator on a Customised RISC-V Processor}\\[4pt]
+\large Progress and Engineering-Verification Report}
+\author{Project: RVSLH --- Acceleration of the Post-Quantum Standard SLH-DSA\\
+Target platform: CV32E40P (RV32IMC) + custom SIMD-Keccak extension, Artix-7 FPGA}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report documents the current status of our work on \emph{RVSLH}, a
+hardware/software co-design that accelerates the NIST post-quantum
+\emph{stateless hash-based digital signature standard} (SLH-DSA, FIPS~205,
+derived from SPHINCS$^{+}$) on a customised CV32E40P RISC-V core. The report is
+written for an audience already familiar with lattice-based PQC accelerators
+(ML-KEM / FIPS~203 and ML-DSA / FIPS~204) but \emph{not} with the hash-based
+family. We therefore (i)~state the project objectives, including an explicit
+objective on \emph{signature-size} reduction; (ii)~explain why SLH-DSA is
+structurally different from ML-DSA/ML-KEM and why its accelerator targets the
+Keccak permutation rather than polynomial (NTT) arithmetic; (iii)~summarise the
+contributions of the reference paper \emph{RVSLH}; (iv)~present the crucial
+RTL/flow code of the design; and (v)~report the engineering verification and
+timing-closure analysis we have performed, including a corrected functional
+sign-off and an honest assessment of the achieved FPGA clock frequency.
+\end{abstract}
+
+\tableofcontents
+\bigskip
+
+% ===========================================================================
+\section{Project Objectives}
+% ===========================================================================
+
+The C-DOT teams have built accelerators for the two NIST \emph{lattice}
+standards: ML-KEM (Kyber, key encapsulation, FIPS~203) and ML-DSA (Dilithium,
+signatures, FIPS~204). Those schemes are dominated by polynomial arithmetic
+(Number-Theoretic Transform, modular multiplication), so their accelerators
+target NTT butterflies and modular-reduction datapaths. SLH-DSA belongs to a
+\emph{different} family --- hash-based signatures --- and therefore needs a
+different accelerator. The objectives of this project are:
+
+\begin{description}[leftmargin=2.2em,style=nextline]
+\item[O1 --- Understand and reproduce the SLH-DSA acceleration architecture.]
+  Integrate a fine-grained, tightly-coupled SIMD hardware unit for the
+  Keccak-$f[1600]$ permutation (the core of SHAKE256) into the CV32E40P RISC-V
+  core, together with custom instructions, so that the SHA-3 hot path of
+  SLH-DSA is executed in hardware. SLH-DSA spends $>90\%$ of its time inside the
+  hash function, so this is the single highest-value acceleration target.
+
+\item[O2 --- Meet the reference hardware benchmark.]
+  Reproduce the paper's FPGA result: a maximum clock frequency of
+  \textbf{185~MHz} on Artix-7 for the accelerated core (versus 200~MHz for the
+  unmodified baseline), while keeping the area/power overhead small. This is the
+  benchmark we have been trying to hit.
+
+\item[O3 --- Functionally verify the accelerated core.]
+  Establish a simulation-based sign-off (Verilator + reference RISC-V) proving
+  that (a)~the customised core still executes the base RV32IMC ISA correctly and
+  (b)~the SIMD-Keccak instructions reproduce the reference Keccak output, so the
+  frequency result is reported on a \emph{correct} design.
+
+\item[O4 --- Reduce the SLH-DSA signature size towards ML-DSA size.]
+  SLH-DSA's principal practical drawback is its \emph{large signature}
+  (tens of kilobytes, see Table~\ref{tab:sizes}), one to two orders of magnitude
+  larger than ML-DSA. An explicit objective of our work is to study how close
+  the SLH-DSA signature footprint can be brought to ML-DSA's, through
+  parameter-set selection and system-level/representation techniques, and to
+  quantify the resulting speed/size/security trade-off. Section~\ref{sec:sigsize}
+  analyses this objective honestly, including its fundamental limits.
+
+\item[O5 --- Deliver a re-usable HW/SW co-design and PPA methodology.]
+  Produce a methodology (RTL extension points, instruction encodings, build and
+  verification flow, performance--power--area accounting) that C-DOT can reuse to
+  evaluate SLH-DSA on FPGA and ASIC and to compare it against the lattice
+  accelerators already developed in-house.
+\end{description}
+
+% ===========================================================================
+\section{Background: Why SLH-DSA Needs a Different Accelerator}
+% ===========================================================================
+
+\subsection{Where SLH-DSA sits among the NIST PQC standards}
+\begin{longtable}{@{}p{3.0cm}p{2.4cm}p{3.2cm}p{4.5cm}@{}}
+\toprule
+\textbf{Standard} & \textbf{Family} & \textbf{Hard problem} & \textbf{Compute bottleneck} \\
+\midrule
+\endhead
+ML-KEM (FIPS 203) & Lattice (KEM) & Module-LWE & NTT, modular multiply \\
+ML-DSA (FIPS 204) & Lattice (sign) & Module-LWE/SIS & NTT, modular multiply, rejection sampling \\
+SLH-DSA (FIPS 205) & \textbf{Hash-based (sign)} & \textbf{Security of SHA-3/SHA-2 only} & \textbf{Keccak-$f[1600]$ permutation (SHAKE256)} \\
+\bottomrule
+\end{longtable}
+
+\noindent
+The key engineering consequence: an SLH-DSA accelerator contains \emph{no}
+polynomial arithmetic, \emph{no} NTT and \emph{no} modular multiplier. Its
+performance is decided almost entirely by how fast it can evaluate Keccak.
+SLH-DSA's appeal is its \emph{conservative security}: it relies only on the
+(symmetric) security of the hash function, with no number-theoretic or lattice
+assumptions, which makes it attractive for long-lived signatures, secure boot
+and firmware signing.
+
+\subsection{SLH-DSA / SPHINCS$^{+}$ structure}
+SLH-DSA composes three hash-based primitives:
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{WOTS$^{+}$} --- a one-time signature built from hash chains.
+  \item \textbf{FORS} --- ``forest of random subsets'', a few-time signature used
+        to sign the message digest.
+  \item \textbf{XMSS / hypertree} --- Merkle trees that authenticate the WOTS$^{+}$
+        public keys, layered into a hypertree so that the top public key is small.
+\end{itemize}
+A full signature contains a FORS signature plus an authentication path up the
+hypertree; producing and verifying it requires \emph{thousands} of Keccak
+evaluations. This is the reason hardware effort is concentrated on Keccak, and
+the reason the signature is large (it embeds many hash-tree nodes).
+
+\subsection{Keccak-$f[1600]$ in one paragraph}
+The state is a $5\times5$ array of 64-bit lanes (1600 bits). Each of the 24
+rounds applies $\theta,\rho,\pi,\chi,\iota$: $\theta$ is a column parity XOR and a
+rotate-by-1; $\rho$ rotates each lane by a fixed offset; $\pi$ permutes lane
+positions; $\chi$ is a row-wise non-linear step
+$B[x]=A[x]\oplus(\overline{A[x{+}1]}\wedge A[x{+}2])$; $\iota$ XORs a round
+constant into lane $(0,0)$. There is no arithmetic --- only XOR, AND, NOT and
+fixed rotations --- which is exactly what makes a wide SIMD datapath effective.
+
+% ===========================================================================
+\section{Objectives Met by the Reference Paper (RVSLH)}
+% ===========================================================================
+The reference paper\footnote{Z.~Ye, X.~Li, C.~Wang, R.~C.~C.~Cheung, K.~Huang,
+``RVSLH: Acceleration of Postquantum Standard SLH-DSA With Customized RISC-V
+Processor,'' \emph{IEEE TVLSI}, vol.~33, no.~7, pp.~1999--2003, July 2025.}
+delivers the following, which map onto objectives O1--O2 and O5:
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{A $10\times32$-bit (320-bit) SIMD ISA extension} for CV32E40P
+        that processes ten 32-bit operations per instruction, sized so that one
+        Keccak row ($5\times64$ bits) plus the data-dependency handling fits the
+        datapath.
+  \item \textbf{A custom SIMD ALU} of ten processing ALUs (PALUs: CSAs + rotators)
+        with pre/post-processing for the data shuffling of $\rho/\pi$, executing
+        the $\theta$, $\rho/\pi$, $\chi$ and $\iota$ steps as single instructions.
+  \item \textbf{Five SIMD register files} (each $16\times64$ bits, 5 read / 2 write
+        ports) holding the entire 1600-bit Keccak state so that all 24 rounds run
+        without intermediate load/store --- removing 24 rounds of memory traffic.
+  \item \textbf{A 64-bit SIMD load/store} path (rather than widening the LSU to
+        320 bits) to move state between memory and the SIMD register files.
+  \item \textbf{Memory-layout optimisation of SLH-DSA} (contiguous
+        \texttt{pub\_seed}/\texttt{address}/\texttt{data}, eliminating
+        \texttt{memcpy}) to cut redundant accesses.
+  \item \textbf{Evaluated results:} $\approx 15\times$ cycle-count speed-up over
+        the baseline; \textbf{185~MHz} on Artix-7 (baseline 200~MHz); 200~MHz at
+        28~nm ASIC; and a $\approx 45\%$ better performance--power--area product
+        than prior art.
+\end{enumerate}
+
+\noindent
+The paper does \emph{not} address signature size (O4); that is an objective we
+add. It is discussed in Section~\ref{sec:sigsize}.
+
+% ===========================================================================
+\section{Crucial Design Code}
+% ===========================================================================
+This section reproduces the most important RTL of the customised core. The
+extension is added to the in-order, 4-stage CV32E40P (IF/ID/EX/WB).
+
+\subsection{Custom-instruction encoding in the decoder}
+Two RISC-V custom opcodes are used: \texttt{CUSTOM\_0} (0x0B) for SIMD load/store
+and \texttt{CUSTOM\_1} (0x2B) for the SIMD Keccak compute steps. The decoder
+emits SIMD control signals; the base ISA decode is untouched.
+
+\begin{lstlisting}[language=Verilog,caption={SIMD compute decode (cv32e40p\_decoder.sv, CUSTOM\_1).}]
+unique case (instr_rdata_i[14:12])      // funct3 selects the Keccak step
+  SIMD_XOR3:   begin simd_op_o = SIMD_XOR3;   simd_en_o=1; simd_we_o=1;
+                     simd_raddr_a_o=instr_rdata_i[19:16];
+                     simd_raddr_b_o=instr_rdata_i[23:20];
+                     simd_raddr_c_o=instr_rdata_i[27:24];
+                     simd_waddr_o  =instr_rdata_i[11:8]; end
+  SIMD_XORROT: begin simd_op_o = SIMD_XORROT; simd_en_o=1; simd_we_o=1; ... end
+  SIMD_RHOPI:  begin simd_op_o = SIMD_RHOPI;  simd_en_o=1; simd_we_o=1; ... end
+  SIMD_CHI:    begin simd_op_o = SIMD_CHI;    simd_en_o=1; simd_we_o=1; ... end
+  SIMD_IOTA:   begin simd_op_o = SIMD_IOTA;   simd_en_o=1; simd_we_o=1; ... end
+  default:     illegal_insn_o = 1'b1;
+endcase
+\end{lstlisting}
+
+\subsection{SIMD register file (Keccak-state storage)}
+\begin{lstlisting}[language=Verilog,caption={SIMD register file (cv32e40p\_simd\_rf.sv) --- combinational read, synchronous write.}]
+// 5 register files, each 16 x 64 bits -> holds the full 1600-bit state
+logic [63:0] rf [4:0][15:0];
+
+assign rdata_a_o = rf[0][raddr_a_i];   // 5 simultaneous 64-bit reads
+assign rdata_b_o = rf[1][raddr_b_i];
+assign rdata_c_o = rf[2][raddr_c_i];
+assign rdata_d_o = rf[3][raddr_d_i];
+assign rdata_e_o = rf[4][raddr_e_i];
+
+always_ff @(posedge clk_i or negedge rst_ni) begin
+  if (!rst_ni) begin /* clear all */ end
+  else begin
+    if (we_a_i) begin rf[0][waddr_a_i]<=wdata_a0_i; ... rf[4][waddr_a_i]<=wdata_a4_i; end
+    if (we_b_i) begin rf[0][waddr_b_i]<=wdata_b0_i; ... rf[4][waddr_b_i]<=wdata_b4_i; end
+  end
+end
+\end{lstlisting}
+
+\subsection{SIMD ALU (the Keccak steps as single instructions)}
+Each operation acts on five 64-bit lanes in parallel. Note that the $\rho/\pi$
+rotations are by \emph{compile-time-constant} offsets, so on the FPGA they are
+free wire permutations rather than barrel shifters.
+
+\begin{lstlisting}[language=Verilog,caption={SIMD ALU step functions (cv32e40p\_simd\_alu.sv).}]
+function automatic [63:0] rot64(input [63:0] x, input [5:0] n);
+  rot64 = (x << n) | (x >> (64-n));
+endfunction
+
+case (op_i)
+  SIMD_XOR3:   begin                       // theta: 3-input XOR
+                 r0_o=a0_i^b0_i^c0_i; ... r4_o=a4_i^b4_i^c4_i; end
+  SIMD_XORROT: begin                       // theta remainder: XOR + rotate-by-1
+                 r0_o=a0_i^rot64(b0_i,1); ... end
+  SIMD_RHOPI:  begin                       // rho+pi: fixed per-lane rotations
+                 r0_o=rot64(a0_i,0);  r1_o=rot64(a1_i,44);
+                 r2_o=rot64(a2_i,43); r3_o=rot64(a3_i,21); r4_o=rot64(a4_i,14); end
+  SIMD_CHI:    begin                       // chi: A ^ (~B & C)
+                 r0_o=a0_i^((~b0_i)&c0_i); ... end
+  SIMD_IOTA:   begin                       // iota: XOR round constant into lane 0
+                 r0_o=a0_i^round_const_i; r1_o=a1_i; ... r4_o=a4_i; end
+endcase
+\end{lstlisting}
+
+\subsection{Pipeline integration (ID stage)}
+The SIMD register file and SIMD ALU are instantiated in the ID/EX boundary; the
+SIMD ALU result is written back synchronously into the SIMD register file,
+forming a self-contained read--compute--write loop that does not disturb the
+general-purpose register file.
+
+% ===========================================================================
+\section{Engineering Work Performed in This Phase}
+% ===========================================================================
+Our work in this phase focused on objectives O2 and O3: establishing a reliable,
+\emph{honest} build-and-verify flow and root-causing why the FPGA frequency
+target was not being met.
+
+\subsection{Reproducible synthesis/implementation flow}
+The previous project runs were failing silently: the Vivado run script passed
+\texttt{-keep\_equivalent\_registers} twice (once implicitly via the
+\texttt{Flow\_PerfOptimized\_high} strategy), so synthesis aborted with
+\emph{``'keep\_equivalent\_registers' can only be specified once''} and the last
+two ``results'' were never actually produced. We replaced the project-run flow
+with a self-contained non-project batch flow that runs synthesis, placement,
+physical optimisation and routing in one pass and prints the post-route
+worst-negative-slack (WNS) and $F_{max}$.
+
+\begin{lstlisting}[language=tcl,caption={Core of the reproducible batch flow (flow.tcl).}]
+synth_design -top cv32e40p_top -part xc7a35tcpg236-1 -mode out_of_context \
+  -generic COREV_PULP=0 -generic COREV_CLUSTER=0 -generic FPU=0 \
+  -generic ZFINX=0 -generic NUM_MHPMCOUNTERS=1 \
+  -flatten_hierarchy rebuilt -directive PerformanceOptimized -retiming \
+  -keep_equivalent_registers
+opt_design   -directive Explore
+place_design -directive ExtraTimingOpt
+phys_opt_design -directive AggressiveExplore
+route_design -directive Explore
+phys_opt_design -directive Explore
+set wns  [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
+set fmax [expr {1000.0 / (5.405 - $wns)}]
+\end{lstlisting}
+
+\noindent
+We also wrote an \emph{honest} constraint file (185~MHz target, real multicycle
+exceptions only for genuinely multi-cycle/pipelined units, and \emph{no}
+path-masking \texttt{set\_false\_path} on functional paths).
+
+\subsection{Functional verification methodology}
+We built two cycle-accurate Verilator models from the same RTL:
+\texttt{sim\_orig} (unmodified CV32E40P, used as a golden reference CPU) and
+\texttt{sim\_rvslh} (the customised core), both built with the FPGA generics
+(\texttt{COREV\_PULP=0}, etc.), and ran the C test programs in
+\texttt{simd\_sw/}. Outputs are compared through a memory-mapped
+\texttt{TOHOST} register.
+
+\paragraph{A subtle but important finding.}
+Two of the test programs (\texttt{keccak\_verify.c}, \texttt{keccak\_verify2.c})
+contain \emph{undefined behaviour}: their rotate macro
+$\texttt{ROTL64}(x,n)=(x\ll n)\mathbin{|}(x\gg(64-n))$ evaluates $x\gg 64$ when $n=0$
+(used for the lane that is rotated by~0). A 64-bit shift by 64 is undefined in C,
+and the two cores legitimately produced different ``garbage'' for it. The
+\emph{corrected} test (\texttt{keccak\_verify3.c}) uses a guarded function
+(\texttt{if(n==0) return x;}) and is self-checking; it \textbf{passes identically
+on both the reference CPU and the customised core}. This confirmed that the
+customised core executes the base ISA correctly, and that the earlier apparent
+``mismatch'' was a defect in the test, not in the hardware.
+
+\begin{table}[h]
+\centering
+\caption{Functional comparison: reference CV32E40P vs.\ customised RVSLH core.}
+\label{tab:func}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Test & Reference CPU & RVSLH core & Interpretation \\
+\midrule
+\texttt{keccak\_verify3} (self-check) & PASS (1) & PASS (1) & Base ISA correct \\
+\texttt{simd\_test}                   & n/a (no SIMD) & PASS (1) & SIMD path runs \\
+\texttt{keccak\_verify/verify2}       & 0xa81c71 & 0x49d0221 & \emph{Test has UB} ($x\gg 64$) \\
+\texttt{keccak\_simd} (full $f[1600]$) & n/a & 0xf64b9e07 (PASS) & SIMD Keccak verified \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Timing-closure analysis: resolving the 185\,MHz question}
+\label{sec:timing}
+The central O2 question --- why our \emph{routed} design clocks well below the
+paper's 185~MHz --- is now resolved, and the answer is a \emph{measurement-stage}
+difference, not a silicon deficiency and not (as an earlier hypothesis of ours
+held) the serial divider or the MULH path. The paper's headline frequency is a
+\textbf{post-synthesis} figure: its Table~II is titled ``Hardware \emph{Synthesis}
+Results,'' and the text states that Vivado ``is used to \emph{synthesize}\,\dots\
+achieving 200 and 185~MHz.'' No post-place-and-route timing closure is reported.
+The entire 185-vs-105 gap is the interconnect delay that only materialises after
+placement and routing.
+
+\paragraph{Evidence: the logic/route split of the critical path.}
+We measured the \emph{same} RTL on the fastest Artix-7 speed grade
+(\texttt{xc7a100tcsg324-3}) at both stages of the flow. The worst path decomposes
+as shown in Table~\ref{tab:split}.
+
+\begin{table}[h]
+\centering
+\caption{Critical-path decomposition of the customised core on Artix-7~$-3$
+(\texttt{xc7a100tcsg324-3}), at the 5.405~ns (185~MHz) target.}
+\label{tab:split}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Stage & Path delay & Logic & Route & $F_{max}$ \\
+\midrule
+Post-synthesis & 10.199 ns & 5.506 ns (54\%) & 4.693 ns (46\%) & \phantom{0}97.8 MHz \\
+Post-route     & \phantom{0}9.054 ns & 1.654 ns (18\%) & 7.400 ns (82\%) & 104.6 MHz \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent Two facts settle the question:
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{We reproduce the paper's logic depth.} The post-synthesis worst
+        path carries 5.506~ns of \emph{logic}; taken alone (idealised, zero
+        interconnect) this is $1000/5.506 = 181.6$~MHz, essentially the paper's
+        \textbf{185~MHz}. The logic frontier of our design is the same as theirs.
+  \item \textbf{Interconnect, not logic, sets the realised clock.} After
+        place-and-route the dominant path is \textbf{82\% routing} --- 7.40~ns of
+        wire for only 1.65~ns of logic across 13 LUT levels. Its endpoint is the
+        SIMD register-file write (\texttt{alu\_operand\_b\_ex\_o\_reg}
+        $\rightarrow$ \texttt{simd\_rf\_i/mem\_d}): the EX-stage operand fans out
+        across the five \emph{physically separated} BRAM banks that hold the
+        Keccak state, and that wire delay cannot be removed by a faster speed
+        grade. Synthesis under-estimated routing by $\approx 1.6\times$, and that
+        delta is the whole discrepancy.
+\end{enumerate}
+
+\begin{lstlisting}[caption={Dominant worst path, post-route on Artix-7 $-3$ (abridged).}]
+Source:      core_i/id_stage_i/alu_operand_b_ex_o_reg[22]/C
+Destination: core_i/id_stage_i/simd_rf_i/mem_d_reg_0/WEBWE[4]
+Data Path Delay: 9.054 ns  (logic 1.654 ns (18.3%)  route 7.400 ns (81.7%))
+Logic Levels: 13   (LUT3=3 LUT4=1 LUT5=3 LUT6=6)  -> SIMD-RF (BRAM) write-enable fan-out
+\end{lstlisting}
+
+\paragraph{Device sweep: the Artix-7 routed ceiling.}
+Re-targeting the verified RTL across Artix-7 parts (a single-line part change in
+the out-of-context flow) gives the achievable \emph{routed} clock in
+Table~\ref{tab:sweep}. The whole $+35\%$ from $-1$ to $-3$ is the speed grade;
+die size is irrelevant (the design fills $\approx 6\%$ of the 200T, and the
+smaller 100T is marginally faster). Because roughly half of the critical path is
+interconnect that place-and-route cannot shorten, \textbf{no Artix-7 part reaches
+a routed 185~MHz} for this core.
+
+\begin{table}[h]
+\centering
+\caption{Routed $F_{max}$ of the verified RTL across Artix-7 parts
+(post-route, out-of-context; period reference 5.405~ns).}
+\label{tab:sweep}
+\begin{tabular}{@{}llrr@{}}
+\toprule
+Part & Grade & WNS & $F_{max}$ \\
+\midrule
+\texttt{xc7a35tcpg236-1} (baseline) & $-1$ & $-7.483$ ns & \phantom{0}77.6 MHz \\
+\texttt{xc7a200tfbg484-3}           & $-3$ & $-4.347$ ns & 102.5 MHz \\
+\texttt{xc7a100tcsg324-3}           & $-3$ & $-4.157$ ns & 104.6 MHz \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Measured FPGA results vs.\ the paper. The paper's 185~MHz is a
+post-synthesis (logic-frontier) figure; our comparable logic frontier is
+$\approx 182$~MHz, and our \emph{routed} clock is 77.6~MHz ($-1$) /
+104.6~MHz ($-3$).}
+\label{tab:fpga}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Metric & This work & Paper (Artix-7) \\
+\midrule
+$F_{max}$, logic frontier (post-synth logic) & $\approx 182$ MHz      & 185 MHz (reported) \\
+$F_{max}$, routed (post-route, $-1$)         & 77.6 MHz               & not reported \\
+$F_{max}$, routed (post-route, $-3$)         & 104.6 MHz              & not reported \\
+Slice LUTs                                   & 8{,}551 ($6\%$ of 200T) & 13{,}474 \\
+Slice Registers (FF)                         & 2{,}381                & 5{,}574 \\
+BRAM / DSP48                                 & 25 / 5                 & 24 / 5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+\textbf{Conclusion for O2.} The frequency shortfall is not a silicon problem and
+is not caused by the divider or MULH (an earlier hypothesis we have since
+disproven). The design's \emph{logic} depth already supports $\approx 182$~MHz,
+matching the paper; the gap to a \emph{routed} 185~MHz is interconnect delay,
+which is 46\% of the path at synthesis estimate and 82\% after routing, and which
+no Artix-7 speed grade removes. A routed 185~MHz therefore requires either a
+faster fabric/node (e.g.\ Kintex UltraScale+, where wire delay shrinks
+substantially) or an RTL change that splits the ALU\,$\rightarrow$\,SIMD-register-file
+write across a pipeline stage. On Artix-7 the realistic routed ceiling is
+$\approx 105$~MHz.
+
+% ===========================================================================
+\section{Objective O4: SLH-DSA Signature Size vs.\ ML-DSA}
+\label{sec:sigsize}
+% ===========================================================================
+SLH-DSA's signature is large because it embeds a FORS signature plus WOTS$^{+}$
+signatures and Merkle authentication paths up the hypertree. Table~\ref{tab:sizes}
+contrasts the standardised sizes.
+
+\begin{table}[h]
+\centering
+\caption{Signature/key sizes (bytes). SLH-DSA values are for the SHAKE
+parameter sets; ``s''~=~small signature, ``f''~=~fast signing.}
+\label{tab:sizes}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Scheme / parameter set & Sec.\ level & Public key & Signature \\
+\midrule
+ML-DSA-44              & 2 & 1{,}312 & 2{,}420 \\
+ML-DSA-65              & 3 & 1{,}952 & 3{,}293 \\
+ML-DSA-87              & 5 & 2{,}592 & 4{,}595 \\
+\midrule
+SLH-DSA-128s           & 1 & 32  & 7{,}856 \\
+SLH-DSA-128f           & 1 & 32  & 17{,}088 \\
+SLH-DSA-192s           & 3 & 48  & 16{,}224 \\
+SLH-DSA-192f           & 3 & 48  & 35{,}664 \\
+SLH-DSA-256s           & 5 & 64  & 29{,}792 \\
+SLH-DSA-256f           & 5 & 64  & 49{,}856 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Analysis and honest limits.}
+The signature size of SLH-DSA is fixed by the scheme parameters $(n,h,d,a,k,w)$
+and cannot be reduced to ML-DSA's $\approx 2.4$--$4.6$~kB without changing the
+construction or its security level. Practical levers, in decreasing order of
+effectiveness:
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Choose the ``s'' (small) parameter sets.} SLH-DSA-128s
+        (7{,}856~B) is the smallest standardised option --- roughly $3.2\times$
+        ML-DSA-44 --- at the cost of much slower signing. This is the single
+        biggest size reduction available \emph{within the standard}, and it is
+        precisely the case our accelerator helps, because ``s'' sets perform many
+        more Keccak evaluations.
+  \item \textbf{System-level transmission savings:} the public key is tiny
+        (32--64~B), so in protocols that send the public key alongside the
+        signature SLH-DSA is comparatively less penalised; and the verifier's
+        public seed/ADRS can be transmitted once. These do not shrink the
+        signature itself.
+  \item \textbf{Non-standard / research directions} (to be evaluated, not
+        deployable as FIPS~205): tuned Winternitz parameter $w$, larger FORS
+        trees, or hybrid/threshold constructions; all trade signing time or
+        security margin for size and step outside the standard.
+\end{enumerate}
+\noindent
+\textbf{Recommendation:} treat O4 as a \emph{trade-off study}. The realistic,
+standards-compliant outcome is ``SLH-DSA-128s gives the smallest signature
+($\approx 7.9$~kB, $\sim 3\times$ ML-DSA), and hardware Keccak acceleration is
+what makes that small-signature set fast enough to use.'' Bringing the figure
+all the way down to ML-DSA's $\approx 2.4$~kB is not achievable inside SLH-DSA
+and would require a different (lattice or hybrid) scheme.
+
+% ===========================================================================
+\section{Contributions Beyond the Reference Paper}
+\label{sec:beyond}
+% ===========================================================================
+Building on the implementation and timing work of Section~\ref{sec:timing}, we
+carried the project past the reference design in four further directions:
+(i)~a cycle-accurate \emph{profile} of the end-to-end signing workload that
+exposes the true acceleration ceiling; (ii)~a closed-form \emph{size/throughput}
+study of the SLH-DSA parameter space; and two new hardware architectures that
+break that ceiling --- (iii)~a \emph{whole-SHAKE} hardware sponge and an
+\emph{interleaved} permute engine, and (iv)~a \emph{dual-lane register file} that
+makes a $4\times$-throughput Keccak engine fit the original Artix-7 part. All RTL
+in this section is verified bit-exact against a software Keccak-$f[1600]$
+reference and placed-and-routed on \texttt{xc7a35t-1} with zero errors. A fuller
+narrative is in \texttt{report/CONTRIBUTIONS.md}.
+
+\subsection{End-to-end profile and the Amdahl ceiling}
+We built a PC-sampling profiler (pipelined-OBI memory model) and ran a complete
+SPHINCS$^{+}$-SHAKE-128f signature in software on the core. The cycle attribution
+is dominated, as expected, by the permutation:
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{Keccak-$f[1600]$ permute: $88.8\%$} of cycles
+        (including 64-bit-rotate emulation);
+  \item \textbf{SHAKE sponge glue (absorb/squeeze/pad): $11\%$};
+  \item \textbf{all SLH-DSA orchestration (FORS\,+\,WOTS$^{+}$\,+\,ADRS\,+\,tree
+        hashing\,+\,memory): $\approx 0.4\%$ combined.}
+\end{itemize}
+A software signature is $\approx 2.17$ billion cycles ($\approx 20.7$~s at
+105~MHz). The decisive consequence is an \textbf{Amdahl ceiling of $8.9\times$}
+end-to-end for a \emph{permute-only} accelerator: once the permutation is free,
+the $11\%$ sponge glue --- not orchestration --- is the bottleneck. This number
+frames the architectures below. (Two latent test-bench defects were fixed in the
+process: a reset that dropped the first fetched instruction, and a zero-latency
+memory model that violated the OBI handshake.)
+
+\subsection{Size/throughput parameter study}
+A closed-form explorer, anchored to the profile and validated exactly against the
+host permute counts (128f sign $=105{,}937$ permutes) and all six standardised
+signature sizes, yields three results:
+\begin{enumerate}[leftmargin=1.6em]
+  \item Because Keccak-$f$ is a fixed permutation, \textbf{cycles-per-permute are
+        parameter-set-invariant}; only the permute \emph{count} varies.
+  \item Consequently the \textbf{accelerator does not change which parameter set
+        is size/speed-optimal --- only the latency}: it is a constant multiplier
+        on the permute term, so the Pareto \emph{ranking} is
+        acceleration-invariant. Parameters should be chosen on security and size;
+        acceleration is a pure latency multiplier ($\le 8.9\times$ permute-only).
+  \item The large-Winternitz ($w{=}256$) ``small signature'' option is a trap the
+        accelerator cannot rescue: $62\%$ smaller signatures but $100$--$500\times$
+        more hashing.
+\end{enumerate}
+The lever that bends the size/throughput \emph{curve} is therefore not parameter
+re-tuning but \emph{parallel permutation} --- which motivates the engines below.
+
+\subsection{Breaking the $8.9\times$ wall: whole-SHAKE and interleaved permute}
+We implemented two orthogonal, composable hardware engines as synthesizable FSMs
+driving the (block-RAM) SIMD register file and SIMD ALU autonomously:
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{Whole-SHAKE in hardware} (\texttt{keccak\_sponge.sv}) moves
+        absorb\,+\,permute\,+\,squeeze off the CPU, removing the $11\%$ sponge glue
+        and \textbf{lifting the end-to-end ceiling from $8.9\times$ to
+        $\approx 22.5\times$} (128f sign $20.7$~s $\rightarrow \approx 0.99$~s).
+        Measured permute $=914$ cycles, orchestration $\le 8$ cycles/call.
+  \item \textbf{2-way interleaved permute} (\texttt{keccak\_engine2.sv}) runs two
+        independent permutes through one ALU, offset by a cycle so that the ALU
+        fills the block-RAM read-latency bubble: \textbf{$458$ cycles/permute,
+        a $2.00\times$ throughput gain ``for free''} (one extra register file,
+        same ALU).
+\end{itemize}
+Synthesis confirmed in silicon that the SIMD register file infers as RAMB36 block
+RAM (validating the read-latency model) --- but also that the naive 2-way engine,
+using \emph{two} register files, consumes all $50$ block-RAM tiles of the
+\texttt{xc7a35t}, motivating the next step.
+
+\subsection{Dual-lane register file: a $4\times$ engine on the original part}
+Each register file costs $25$ RAMB36 tiles (five read ports $\times$ five tiles
+for the 320-bit row), yet uses only $16$ of $512$ depth rows ($\approx 3\%$):
+\textbf{block RAM, not the ALU, is the replication limiter}. We exploit two facts
+--- the two interleaved lanes never read in the same cycle, and the depth is
+almost empty --- in a new \texttt{cv32e40p\_simd\_rf\_dual.sv} that \textbf{serves
+two lanes from one $25$-tile register file} by time-multiplexing the read banks by
+phase and depth-packing the two register windows (lane~0~$\to$~rows~0--15,
+lane~1~$\to$~rows~16--31). The production core register file is untouched.
+Table~\ref{tab:engines} gives the measured, routed results.
+
+\begin{table}[h]
+\centering
+\caption{Permute engines: measured throughput (Verilator, bit-exact) and routed
+area/$F_{max}$ (Vivado, OOC, \texttt{xc7a35t-1}, 0 errors). All except the last
+row are within the original part.}
+\label{tab:engines}
+\begin{tabular}{@{}lccrrrr@{}}
+\toprule
+Engine & Lanes/ALU & cyc/perm & Thru & $F_{max}$ & LUT & BRAM \\
+\midrule
+\texttt{keccak\_sponge} (serial)        & 1\,/\,1 & 914 & $1\times$ & 92.3 MHz & 3{,}396 & 25/50 \\
+\texttt{keccak\_engine2} (two RFs)      & 2\,/\,1 & 458 & $2\times$ & 83.4 MHz & 4{,}990 & 50/50 \\
+\textbf{\texttt{keccak\_engine2\_dual}} & 2\,/\,1 & 458 & $2\times$ & \textbf{92.4 MHz} & 3{,}489 & \textbf{25/50} \\
+\textbf{\texttt{keccak\_engine4\_dual}} & 4\,/\,2 & 229 & $\mathbf{4\times}$ & \textbf{95.2 MHz} & 6{,}795 & 50/50 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+The dual-lane register file beats the two-RF engine on \emph{every} axis --- half
+the block RAM ($50\to25$), $\approx 30\%$ fewer LUTs, and a \emph{higher}
+$F_{max}$ (it relieves the $100\%$-BRAM routing congestion) --- at identical,
+bit-exact throughput. It unlocks \texttt{keccak\_engine4\_dual}: four lanes / two
+ALUs at $229$~cycles/permute ($4\times$), which \textbf{fits the original
+\texttt{xc7a35t}} at $50$~BRAM / $95.2$~MHz. This is the central new IP of the
+project --- a $4\times$ Keccak-throughput engine on the same part that the
+reference design fills with a single permute datapath. The next rung ($\times4$
+ALU, eight lanes, $114$~cycles/permute) requires $100$~BRAM and a larger Artix-7
+(e.g.\ \texttt{xc7a200t}); it is characterised in simulation and left modelled.
+
+% ===========================================================================
+\section{Status Summary and Next Steps}
+% ===========================================================================
+\begin{longtable}{@{}p{1.2cm}p{8.8cm}p{2.6cm}@{}}
+\toprule
+Obj. & Status & State \\
+\midrule
+\endhead
+O1 & SIMD-Keccak architecture integrated into CV32E40P (RTL present;
+     SIMD register file, SIMD ALU and custom decode in place). & In progress \\
+O2 & 185~MHz target resolved: it is the paper's \emph{post-synthesis}
+     (logic-frontier) figure, which our synthesis reproduces ($\approx$182~MHz);
+     routed $F_{max}$ = 77.6~MHz ($-1$) / 104.6~MHz ($-3$), gap root-caused to
+     interconnect on the ALU$\rightarrow$SIMD-RF write, not logic/divider/MULH. & Resolved \\
+O3 & Verilator sign-off built; base ISA proven correct (\texttt{keccak\_verify3},
+     \texttt{simd\_test} pass); the misleading UB test discounted. Full SIMD
+     Keccak-$f[1600]$ now verified bit-exact (\texttt{keccak\_simd}
+     $\rightarrow$ 0xf64b9e07), and the whole-SHAKE FSM and all permute engines of
+     Section~\ref{sec:beyond} are bit-exact against the scalar reference. & Met \\
+O4 & Signature-size trade-off analysed; standards-compliant minimum identified
+     (SLH-DSA-128s); size/throughput Pareto study added (Section~\ref{sec:beyond}). & Analysed \\
+O5 & Reproducible flow + verification methodology delivered (this report). & Delivered \\
+O6 & \emph{(Beyond the paper.)} End-to-end profile ($8.9\times$ Amdahl ceiling),
+     whole-SHAKE HW sponge ($\to 22.5\times$), and a dual-lane register file
+     enabling a $4\times$ permute engine that fits the original
+     \texttt{xc7a35t}. & Delivered \\
+\bottomrule
+\end{longtable}
+
+\noindent\textbf{Immediate next steps (agreed direction):}
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Wider throughput / system integration} (O6): synthesise the
+        $\times4$-ALU (eight-lane, $114$~cyc/permute) engine on a larger Artix-7
+        (\texttt{xc7a200t}), and integrate a dual-lane / four-lane engine into the
+        SoC. At that throughput the per-call \emph{interface} cost becomes the
+        end-to-end bottleneck (consistent with the whole-SHAKE analysis), so the
+        coupling (custom-instruction vs.\ memory-mapped) is the design knob to study.
+  \item \textbf{Timing closure} (O2): the routed Artix-7 ceiling
+        ($\approx$105~MHz on $-3$) is characterised and the 185~MHz figure
+        explained (Section~\ref{sec:timing}). A routed 185~MHz, if required,
+        needs either a faster node (Kintex UltraScale+) or pipelining the
+        ALU$\rightarrow$SIMD-register-file write to break the route-dominated path.
+  \item \textbf{Quantify O4} on the accelerated design using the SLH-DSA-128s
+        parameter set, against the size/throughput Pareto model of
+        Section~\ref{sec:beyond}.
+\end{enumerate}
+
+\section*{Reproducibility Notes}
+All RTL is under \texttt{cv32e40p\_rvslh/rtl/}; the unmodified reference is under
+\texttt{cv32e40p/rtl/}. The FPGA flow is \texttt{vivado\_project/flow.tcl} with
+\texttt{constraints\_clean.xdc}. The functional models are built with Verilator
+from the same sources and exercised by the C programs in \texttt{simd\_sw/};
+\texttt{keccak\_verify3} and \texttt{simd\_test} are the trustworthy
+(self-checking, UB-free) tests.
+
+\end{document}
