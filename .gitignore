@@ -36,3 +36,6 @@ verilator_tb/sim_*
 # ---- Python cache ----
 __pycache__/
 *.pyc
+
+# ---- secrets (never commit) ----
+github_token.txt
