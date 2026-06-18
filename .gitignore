@@ -4,9 +4,6 @@
 /cv32e40p/
 /sphincsplus/
 
-# ---- Reference paper (third-party, not our work) ----
-/RVSLH_Acceleration_of_Postquantum_Standard_SLH-DSA_With_Customized_RISC-V_Processor.pdf
-
 # ---- Vivado / FPGA build output ----
 /vivado_project/
 /.Xil/
